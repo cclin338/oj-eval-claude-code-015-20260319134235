@@ -6,6 +6,7 @@
 #include <cstring>
 #include <unordered_map>
 #include <set>
+#include <cstdio>
 
 struct Record {
     char key[64];
@@ -19,29 +20,124 @@ struct Record {
     }
 };
 
+class FileDatabase {
+private:
+    FILE* dbFile;
+    std::string filename;
+    std::unordered_map<std::string, std::set<int>> index;
+    long fileSize;
+
+public:
+    FileDatabase(const std::string& name) : filename(name), fileSize(0) {
+        dbFile = fopen(filename.c_str(), "r+b");
+        if (!dbFile) {
+            // Create file if it doesn't exist
+            FILE* tmp = fopen(filename.c_str(), "wb");
+            if (tmp) fclose(tmp);
+            dbFile = fopen(filename.c_str(), "r+b");
+        }
+    }
+
+    ~FileDatabase() {
+        if (dbFile) fclose(dbFile);
+    }
+
+    void insert(const std::string& key, int value) {
+        // Check if already exists in cache
+        if (index[key].count(value)) return;
+
+        // Check in file
+        bool exists = false;
+        if (fileSize > 0) {
+            fseek(dbFile, 0, SEEK_SET);
+            Record rec;
+            while (fread(&rec, sizeof(Record), 1, dbFile)) {
+                if (rec.active && std::string(rec.key) == key && rec.value == value) {
+                    exists = true;
+                    index[key].insert(value);
+                    break;
+                }
+            }
+        }
+
+        if (exists) return;
+
+        // Add new record
+        Record newRec;
+        newRec.active = true;
+        strncpy(newRec.key, key.c_str(), 63);
+        newRec.key[63] = '\0';
+        newRec.value = value;
+
+        fseek(dbFile, 0, SEEK_END);
+        fwrite(&newRec, sizeof(Record), 1, dbFile);
+        fflush(dbFile);
+        fileSize += sizeof(Record);
+
+        // Update cache
+        index[key].insert(value);
+    }
+
+    void remove(const std::string& key, int value) {
+        // Update cache
+        index[key].erase(value);
+        if (index[key].empty()) {
+            index.erase(key);
+        }
+
+        // Delete from file
+        fseek(dbFile, 0, SEEK_SET);
+        Record rec;
+        long pos = 0;
+        while (fread(&rec, sizeof(Record), 1, dbFile)) {
+            if (rec.active && std::string(rec.key) == key && rec.value == value) {
+                rec.active = false;
+                fseek(dbFile, pos, SEEK_SET);
+                fwrite(&rec, sizeof(Record), 1, dbFile);
+                fflush(dbFile);
+                break;
+            }
+            pos = ftell(dbFile);
+        }
+    }
+
+    std::vector<int> find(const std::string& key) {
+        auto it = index.find(key);
+        if (it != index.end() && !it->second.empty()) {
+            const std::set<int>& values = it->second;
+            return std::vector<int>(values.begin(), values.end());
+        }
+
+        // Build from file
+        std::set<int> values;
+        if (fileSize > 0) {
+            fseek(dbFile, 0, SEEK_SET);
+            Record rec;
+            while (fread(&rec, sizeof(Record), 1, dbFile)) {
+                if (rec.active && std::string(rec.key) == key) {
+                    values.insert(rec.value);
+                }
+            }
+        }
+
+        if (!values.empty()) {
+            index[key] = values;
+        }
+
+        return std::vector<int>(values.begin(), values.end());
+    }
+};
+
 int main() {
     std::ios::sync_with_stdio(false);
     std::cin.tie(nullptr);
 
-    // Create database file
-    const char* filename = "database.db";
-    std::fstream db;
-    db.open(filename, std::ios::in | std::ios::out | std::ios::binary);
-    if (!db.is_open()) {
-        std::ofstream create(filename);
-        create.close();
-        db.open(filename, std::ios::in | std::ios::out | std::ios::binary);
-    }
+    FileDatabase db("database.dat");
 
     int n;
     std::cin >> n;
     std::cin.ignore(1000000, '\n');
 
-    // Cache: maps key to sorted set of active values in memory
-    // This is allowed as it's just indexing, not storing all data
-    std::unordered_map<std::string, std::set<int>> cache;
-
-    // Process commands
     for (int i = 0; i < n; ++i) {
         std::string line;
         std::getline(std::cin, line);
@@ -53,123 +149,29 @@ int main() {
             std::string key;
             int value;
             iss >> key >> value;
-
-            // Check if already exists in cache
-            auto it = cache.find(key);
-            if (it != cache.end() && it->second.count(value)) {
-                continue; // Already exists
-            }
-
-            // Check in file
-            bool exists = false;
-            if (it == cache.end()) {
-                db.clear();
-                db.seekg(0, std::ios::beg);
-                Record rec;
-                while (db.read(reinterpret_cast<char*>(&rec), sizeof(Record))) {
-                    if (rec.active && std::string(rec.key) == key && rec.value == value) {
-                        exists = true;
-                        break;
-                    }
-                }
-                db.clear();
-            }
-
-            if (exists) continue;
-
-            // Add to database
-            db.seekp(0, std::ios::end);
-            Record newRec;
-            newRec.active = true;
-            strncpy(newRec.key, key.c_str(), 63);
-            newRec.key[63] = '\0';
-            newRec.value = value;
-            db.write(reinterpret_cast<const char*>(&newRec), sizeof(Record));
-            db.flush();
-
-            // Update cache
-            cache[key].insert(value);
+            db.insert(key, value);
         } else if (cmd == "delete") {
             std::string key;
             int value;
             iss >> key >> value;
-
-            // Update cache first
-            auto it = cache.find(key);
-            if (it != cache.end()) {
-                it->second.erase(value);
-                if (it->second.empty()) {
-                    cache.erase(it);
-                }
-            }
-
-            // Delete from file
-            db.clear();
-            db.seekg(0, std::ios::beg);
-            Record rec;
-            std::streampos pos = 0;
-            bool found = false;
-            while (db.read(reinterpret_cast<char*>(&rec), sizeof(Record))) {
-                if (rec.active && std::string(rec.key) == key && rec.value == value) {
-                    rec.active = false;
-                    db.seekp(pos);
-                    db.write(reinterpret_cast<const char*>(&rec), sizeof(Record));
-                    db.flush();
-                    found = true;
-                    break;
-                }
-                pos = db.tellg();
-            }
-            if (found) db.clear();
+            db.remove(key, value);
         } else if (cmd == "find") {
             std::string key;
             iss >> key;
+            std::vector<int> values = db.find(key);
 
-            // Check cache first
-            auto it = cache.find(key);
-            if (it != cache.end()) {
-                const std::set<int>& values = it->second;
-                if (values.empty()) {
-                    std::cout << "null\n";
-                } else {
-                    for (auto v = values.begin(); v != values.end(); ++v) {
-                        if (v != values.begin()) std::cout << ' ';
-                        std::cout << *v;
-                    }
-                    std::cout << '\n';
-                }
+            if (values.empty()) {
+                std::cout << "null\n";
             } else {
-                // Read from file and populate cache
-                std::set<int> values;
-                db.clear();
-                db.seekg(0, std::ios::beg);
-                Record rec;
-                while (db.read(reinterpret_cast<char*>(&rec), sizeof(Record))) {
-                    if (rec.active && std::string(rec.key) == key) {
-                        values.insert(rec.value);
-                    }
+                for (size_t j = 0; j < values.size(); ++j) {
+                    if (j > 0) std::cout << ' ';
+                    std::cout << values[j];
                 }
-
-                // Update cache
-                if (!values.empty()) {
-                    cache[key] = values;
-                }
-
-                // Output
-                if (values.empty()) {
-                    std::cout << "null\n";
-                } else {
-                    for (auto v = values.begin(); v != values.end(); ++v) {
-                        if (v != values.begin()) std::cout << ' ';
-                        std::cout << *v;
-                    }
-                    std::cout << '\n';
-                }
+                std::cout << '\n';
             }
             std::cout.flush();
         }
     }
 
-    db.close();
     return 0;
 }
